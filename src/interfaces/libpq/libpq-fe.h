@@ -68,6 +68,8 @@ extern "C"
 #define LIBPQ_HAS_GET_THREAD_LOCK 1
 /* Indicates presence of the PQAUTHDATA_OAUTH_BEARER_TOKEN_V2 authdata hook */
 #define LIBPQ_HAS_OAUTH_BEARER_TOKEN_V2 1
+/* Indicates presence of PQconnectionAttemptCount and friends */
+#define LIBPQ_HAS_CONNECTION_ATTEMPTS 1
 
 /*
  * Option flags for PQcopyResult
@@ -431,6 +433,9 @@ extern PGpipelineStatus PQpipelineStatus(const PGconn *conn);
 extern int	PQconnectionNeedsPassword(const PGconn *conn);
 extern int	PQconnectionUsedPassword(const PGconn *conn);
 extern int	PQconnectionUsedGSSAPI(const PGconn *conn);
+extern int	PQconnectionAttemptCount(const PGconn *conn);
+extern const PGresult *PQconnectionAttemptResult(const PGconn *conn, int attempt);
+extern PQconninfoOption *PQconnectionAttemptInfo(const PGconn *conn, int attempt);
 extern int	PQclientEncoding(const PGconn *conn);
 extern int	PQsetClientEncoding(PGconn *conn, const char *encoding);
 

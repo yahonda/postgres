@@ -259,6 +259,17 @@ typedef enum
 	PG_BOOL_NO					/* No (false) */
 } PGTernaryBool;
 
+/* A failed connection attempt, see PQconnectionAttemptCount() */
+typedef struct pg_conn_attempt
+{
+	char	   *host;			/* host or hostaddr from the connection
+								 * options */
+	char	   *hostaddr;		/* address actually tried, if any */
+	char	   *port;
+	const char *encryption;		/* "none", "ssl", "gss" or NULL */
+	PGresult   *result;			/* error of the attempt */
+} PGconnAttempt;
+
 /* Typedef for the EnvironmentOptions[] array */
 typedef struct PQEnvironmentOption
 {
@@ -680,6 +691,21 @@ struct pg_conn
 	 */
 	PQExpBufferData errorMessage;	/* expansible string */
 	int			errorReported;	/* # bytes of string already reported */
+
+	/*
+	 * Failed connection attempts of the current connection request, for
+	 * PQconnectionAttemptCount() and friends.  An attempt is in progress
+	 * while attempt_active is set; its error text starts at attempt_msg_start
+	 * in errorMessage.
+	 */
+	struct pg_conn_attempt *attempts;
+	int			nattempts;
+	int			attempts_size;
+	bool		attempt_active;
+	bool		attempt_connected;	/* socket connection was made */
+	int			attempt_msg_start;
+	char	   *attempt_hostaddr;
+	uint8		attempt_enc_method; /* encryption method when it started */
 
 	/* Buffer for receiving various parts of messages */
 	PQExpBufferData workBuffer; /* expansible string */

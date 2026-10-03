@@ -2467,6 +2467,132 @@ emitHostIdentityInfo(PGconn *conn, const char *host_addr)
 	}
 }
 
+/*
+ * clearConnectionAttempts -
+ * Forget the failed connection attempts of a previous connection request.
+ */
+static void
+clearConnectionAttempts(PGconn *conn)
+{
+	for (int i = 0; i < conn->nattempts; i++)
+	{
+		free(conn->attempts[i].host);
+		free(conn->attempts[i].hostaddr);
+		free(conn->attempts[i].port);
+		PQclear(conn->attempts[i].result);
+	}
+	free(conn->attempts);
+	conn->attempts = NULL;
+	conn->nattempts = 0;
+	conn->attempts_size = 0;
+	conn->attempt_active = false;
+	free(conn->attempt_hostaddr);
+	conn->attempt_hostaddr = NULL;
+}
+
+/*
+ * startConnectionAttempt -
+ * Note that we start trying conn->connhost[conn->whichhost], at host_addr if
+ * it is already known.  Any error text appended to conn->errorMessage from
+ * now on belongs to this attempt.
+ */
+static void
+startConnectionAttempt(PGconn *conn, const char *host_addr)
+{
+	free(conn->attempt_hostaddr);
+	conn->attempt_hostaddr = (host_addr && host_addr[0]) ? strdup(host_addr) : NULL;
+	conn->attempt_msg_start = conn->errorMessage.len;
+	conn->attempt_enc_method = conn->current_enc_method;
+	conn->attempt_connected = false;
+	conn->attempt_active = true;
+}
+
+/*
+ * recordFailedConnectionAttempt -
+ * The current connection attempt failed.  Remember where it went and why,
+ * for PQconnectionAttemptCount() and friends.  The error is the PGresult the
+ * server sent, if any, or else the error text libpq appended for it.
+ */
+static void
+recordFailedConnectionAttempt(PGconn *conn)
+{
+	pg_conn_host *ch;
+	PGconnAttempt *attempt;
+	PGresult   *res = NULL;
+	uint8		enc_method;
+
+	if (!conn->attempt_active)
+		return;
+	conn->attempt_active = false;
+
+	if (conn->result && conn->result->resultStatus == PGRES_FATAL_ERROR)
+	{
+		res = conn->result;
+		conn->result = NULL;
+	}
+	else if (conn->errorMessage.len > conn->attempt_msg_start)
+	{
+		res = PQmakeEmptyPGresult(NULL, PGRES_FATAL_ERROR);
+		if (res)
+		{
+			pqSetResultError(res, &conn->errorMessage, conn->attempt_msg_start);
+			pqSaveMessageField(res, PG_DIAG_MESSAGE_PRIMARY, res->errMsg);
+		}
+	}
+	if (res == NULL)
+		return;					/* nothing to report, or out of memory */
+
+	if (conn->nattempts >= conn->attempts_size)
+	{
+		int			newsize = conn->attempts_size ? conn->attempts_size * 2 : 4;
+		PGconnAttempt *newattempts;
+
+		newattempts = realloc(conn->attempts, newsize * sizeof(PGconnAttempt));
+		if (newattempts == NULL)
+		{
+			PQclear(res);
+			return;
+		}
+		conn->attempts = newattempts;
+		conn->attempts_size = newsize;
+	}
+
+	ch = &conn->connhost[conn->whichhost];
+	attempt = &conn->attempts[conn->nattempts++];
+	attempt->host = strdup((ch->host && ch->host[0]) ? ch->host : ch->hostaddr);
+	attempt->hostaddr = conn->attempt_hostaddr;
+	conn->attempt_hostaddr = NULL;
+	attempt->port = strdup((ch->port && ch->port[0]) ? ch->port : DEF_PGPORT_STR);
+
+	/*
+	 * No encryption method is in use before the socket connection is made.
+	 * After that, the current method may have been reset to ENC_ERROR when
+	 * the attempt failed.
+	 */
+	if (!conn->attempt_connected)
+		enc_method = ENC_ERROR;
+	else if (conn->current_enc_method != ENC_ERROR)
+		enc_method = conn->current_enc_method;
+	else
+		enc_method = conn->attempt_enc_method;
+	switch (enc_method)
+	{
+		case ENC_PLAINTEXT:
+			attempt->encryption = "none";
+			break;
+		case ENC_SSL:
+			attempt->encryption = "ssl";
+			break;
+		case ENC_GSSAPI:
+			attempt->encryption = "gss";
+			break;
+		default:
+			attempt->encryption = NULL;
+			break;
+	}
+	attempt->result = res;
+}
+
 /* ----------
  * connectFailureMessage -
  * create a friendly error message on connection failure,
@@ -2743,6 +2869,9 @@ pqConnectDBStart(PGconn *conn)
 	conn->inStart = conn->inCursor = conn->inEnd = 0;
 	conn->outCount = 0;
 
+	/* Forget the failed attempts of any previous connection request */
+	clearConnectionAttempts(conn);
+
 	/*
 	 * Set up to try to connect to the first host.  (Setting whichhost = -1 is
 	 * a bit of a cheat, but PQconnectPoll will advance it to 0 before
@@ -2984,6 +3113,10 @@ PQconnectPoll(PGconn *conn)
 keep_going:						/* We will come back to here until there is
 								 * nothing left to do. */
 
+	/* The current attempt failed if we move on to another address or host */
+	if (conn->try_next_addr || conn->try_next_host)
+		recordFailedConnectionAttempt(conn);
+
 	/* Time to advance to next address, or next host if no more addresses? */
 	if (conn->try_next_addr)
 	{
@@ -3036,6 +3169,8 @@ keep_going:						/* We will come back to here until there is
 
 		/* Drop any address info for previous host */
 		release_conn_addrinfo(conn);
+
+		startConnectionAttempt(conn, NULL);
 
 		/*
 		 * Look up info for the new host.  On failure, log the problem in
@@ -3177,6 +3312,8 @@ keep_going:						/* We will come back to here until there is
 	/* Force a new connection (perhaps to the same server as before)? */
 	if (need_new_connection)
 	{
+		recordFailedConnectionAttempt(conn);
+
 		/* Drop any existing connection */
 		pqDropConnection(conn, true);
 
@@ -3223,6 +3360,7 @@ keep_going:						/* We will come back to here until there is
 	 */
 #define CONNECTION_FAILED() \
 	do { \
+		recordFailedConnectionAttempt(conn); \
 		if (connection_failed(conn)) \
 		{ \
 			need_new_connection = true; \
@@ -3365,6 +3503,7 @@ keep_going:						/* We will come back to here until there is
 					 * connection succeeds, the contents of conn->errorMessage
 					 * won't matter, so this is harmless.)
 					 */
+					startConnectionAttempt(conn, host_addr);
 					emitHostIdentityInfo(conn, host_addr);
 
 					/*
@@ -3631,6 +3770,8 @@ keep_going:						/* We will come back to here until there is
 					Assert(false);
 #endif							/* WIN32 */
 				}
+
+				conn->attempt_connected = true;
 
 				/*
 				 * Make sure we can write before advancing to next step.
@@ -4387,7 +4528,18 @@ keep_going:						/* We will come back to here until there is
 					if (conn->errorMessage.len <= 0 ||
 						conn->errorMessage.data[conn->errorMessage.len - 1] != '\n')
 						appendPQExpBufferChar(&conn->errorMessage, '\n');
-					PQclear(res);
+
+					/*
+					 * Keep an error reported by the server for
+					 * recordFailedConnectionAttempt().
+					 */
+					if (res->resultStatus == PGRES_FATAL_ERROR)
+					{
+						pqClearAsyncResult(conn);
+						conn->result = res;
+					}
+					else
+						PQclear(res);
 					goto error_return;
 				}
 
@@ -4504,6 +4656,14 @@ keep_going:						/* We will come back to here until there is
 						/* Close connection politely. */
 						conn->status = CONNECTION_OK;
 						sendTerminateConn(conn);
+
+						/*
+						 * In the first pass of prefer-standby, rejecting a
+						 * server that is not a standby is expected, so don't
+						 * report it as a failed connection attempt.
+						 */
+						if (conn->target_server_type == SERVER_TYPE_PREFER_STANDBY)
+							conn->attempt_active = false;
 
 						/*
 						 * Try next host if any, but we don't want to consider
@@ -4705,6 +4865,7 @@ keep_going:						/* We will come back to here until there is
 	/* Unreachable */
 
 error_return:
+	recordFailedConnectionAttempt(conn);
 
 	/*
 	 * We used to close the socket at this point, but that makes it awkward
@@ -5084,6 +5245,7 @@ freePGconn(PGconn *conn)
 	}
 
 	/* free everything not freed in pqClosePGconn */
+	clearConnectionAttempts(conn);
 	free(conn->pghost);
 	free(conn->pghostaddr);
 	free(conn->pgport);
@@ -7755,6 +7917,85 @@ PQconnectionUsedPassword(const PGconn *conn)
 		return true;
 	else
 		return false;
+}
+
+/*
+ * PQconnectionAttemptCount
+ *
+ * Return the number of failed connection attempts of the most recent
+ * connection request (PQconnectdb, PQconnectStart, PQreset, ...).  One request
+ * can try several hosts, addresses, and encryption methods; attempts are
+ * numbered from 0 in the order they were made, matching the order of the
+ * messages in PQerrorMessage().  Failed attempts are kept even if a later
+ * attempt succeeded.
+ */
+int
+PQconnectionAttemptCount(const PGconn *conn)
+{
+	if (!conn)
+		return 0;
+	return conn->nattempts;
+}
+
+/*
+ * PQconnectionAttemptResult
+ *
+ * Return the error of failed connection attempt number "attempt", as a
+ * PGresult to be read with PQresultErrorField() and friends.  If the server
+ * reported the error, the result carries all its fields, including the
+ * SQLSTATE; otherwise it only has the message libpq generated.  The result
+ * belongs to the connection and stays valid until the next connection
+ * request or PQfinish(); do not PQclear() it.
+ */
+const PGresult *
+PQconnectionAttemptResult(const PGconn *conn, int attempt)
+{
+	if (!conn || attempt < 0 || attempt >= conn->nattempts)
+		return NULL;
+	return conn->attempts[attempt].result;
+}
+
+/*
+ * PQconnectionAttemptInfo
+ *
+ * Return where failed connection attempt number "attempt" went, as an array
+ * of PQconninfoOption with the keywords "host", "hostaddr", "port" and
+ * "encryption".  The caller must free it with PQconninfoFree().
+ */
+PQconninfoOption *
+PQconnectionAttemptInfo(const PGconn *conn, int attempt)
+{
+	static const char *const keywords[] = {"host", "hostaddr", "port", "encryption"};
+	const PGconnAttempt *a;
+	PQconninfoOption *options;
+	const char *values[4];
+
+	if (!conn || attempt < 0 || attempt >= conn->nattempts)
+		return NULL;
+	a = &conn->attempts[attempt];
+	values[0] = a->host;
+	values[1] = a->hostaddr;
+	values[2] = a->port;
+	values[3] = a->encryption;
+
+	options = calloc(lengthof(keywords) + 1, sizeof(PQconninfoOption));
+	if (options == NULL)
+		return NULL;
+	for (int i = 0; i < lengthof(keywords); i++)
+	{
+		options[i].keyword = unconstify(char *, keywords[i]);
+		options[i].dispchar = "";
+		if (values[i])
+		{
+			options[i].val = strdup(values[i]);
+			if (options[i].val == NULL)
+			{
+				PQconninfoFree(options);
+				return NULL;
+			}
+		}
+	}
+	return options;
 }
 
 int
